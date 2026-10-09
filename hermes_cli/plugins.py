@@ -284,14 +284,19 @@ class PluginContext:
         """This plugin's profile-scoped durable JSON state facade."""
         return PluginState(self.plugin_id, self.manifest.skill_namespace)
 
+    def register_telegram_callback_handler(self, prefix: str, callback: Callable) -> PluginRegistration:
+        """Register a generic, host-authorized Telegram callback namespace."""
+        from hermes_cli.plugins_callbacks import register_telegram_callback_handler
+        return register_telegram_callback_handler(self, prefix, callback)
+
     @cached_property
     def platform_actions(self):
         """Capability-gated platform action facade (``add_reaction``, ``set_thread_title``). Every call
         re-checks ``gateway.platform_actions`` (legacy ``plugins.entries.<id>.allow_platform_actions``,
         default OFF) and returns ``{"ok": bool, ...}`` — verbs never raise into hook dispatch; no adapter
         handles or raw SDK objects."""
-        from hermes_cli.platform_actions import PlatformActions
-        return PlatformActions(self.plugin_id)
+        from hermes_cli.platform_actions import _issue_platform_actions
+        return _issue_platform_actions(self)
 
     def _wrong_type(self, obj: Any, base_class: type, label: str, article: str = "a") -> bool:
         """Warn-and-ignore gate shared by every registrar that requires a base class."""
@@ -1153,6 +1158,12 @@ def _resolve_hook_callback_timeout() -> float:
 class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     """Central manager that discovers, loads, and invokes plugins."""
 
+    def get_telegram_callback_handlers(self) -> List[tuple]:
+        """Snapshot only committed, currently enabled registration generations."""
+        with self._authority_lock:
+            return [entry for entry in self._telegram_callback_handlers
+                    if getattr(self._plugins.get(entry[2]), "enabled", False)]
+
     def __init__(self, scope_key: Optional[str] = None) -> None:
         # Capture the home immutably. Unload can run from a different ambient
         # profile context, but every inverse must target the registration's
@@ -1194,6 +1205,11 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._approval_transports: dict[str, Any] = {}
         self._slack_action_handlers: list[tuple] = []
         self._platform_handler_factories: dict[str, list[tuple]] = {}
+        self._telegram_callback_handlers: list[tuple] = []
+        self._platform_action_contexts: dict[str, PluginContext] = {}
+        # Dedicated lock: deadline workers register while discovery holds its lock.
+        # Lock order: discovery -> authority.
+        self._authority_lock = threading.RLock()
         # Process-owned discovery listeners (``on_plugin_loaded``); never cleared by unload().
         self._plugin_loaded_listeners: list[Callable] = []
         # Event bus: owner-tagged subscriptions (unload removes zombies); one daemon worker keeps

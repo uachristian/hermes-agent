@@ -83,7 +83,11 @@ def _telegram_retry_delay(exc: Exception, attempt: int) -> float | None:
 
 
 async def _send_telegram_message_with_retry(bot, *, attempts: int = 3, **kwargs):
-    """``bot.send_message`` with bounded retries on transient failures."""
+    """Retry ordinary text only; controls have no idempotency/reconciliation key."""
+    if kwargs.get("reply_markup") is not None:
+        # Even a 5xx can follow acceptance. Only definitive rejection may drive
+        # the caller's parse/thread fallback, never transient error replay here.
+        return await bot.send_message(**kwargs)
     for attempt in range(attempts):
         try:
             return await bot.send_message(**kwargs)
@@ -174,6 +178,10 @@ async def _telegram_send_text_chunk(bot, chat_id, chunk, parse_mode, has_html, t
     try:
         return await send(chunk, parse_mode)
     except Exception as md_error:
+        if text_kwargs.get("reply_markup") is not None:
+            from telegram.error import BadRequest
+            if not isinstance(md_error, BadRequest):
+                raise  # An exception substring cannot prove non-delivery.
         # Thread not found — retry without message_thread_id so the message still delivers (matching the
         # gateway adapter's fallback behaviour, issue #27012).
         if _is_telegram_thread_not_found(md_error) and text_kwargs.get("message_thread_id") is not None:
@@ -189,7 +197,7 @@ async def _telegram_send_text_chunk(bot, chat_id, chunk, parse_mode, has_html, t
 
 
 async def _telegram_send_one_media(bot, chat_id, media_path, is_voice, *, caption, parse_mode, has_html,
-                                   thread_kwargs, force_document):
+                                   thread_kwargs, force_document, reply_markup=None):
     """Upload one file with adapter-matching fallbacks (thread-not-found -> no
     ``message_thread_id``; caption parse failure -> plain caption); retries re-seek the file."""
     ext = os.path.splitext(media_path)[1].lower()
@@ -198,6 +206,8 @@ async def _telegram_send_one_media(bot, chat_id, media_path, is_voice, *, captio
     # a multi-file send or a voice note.
     media_kwargs = {**thread_kwargs, **({"caption": caption, "parse_mode": parse_mode}
                                         if caption is not None and not voice_note else {})}
+    if reply_markup is not None:
+        media_kwargs["reply_markup"] = reply_markup
     if voice_note or ext in _TELEGRAM_SEND_AUDIO_EXTS:
         with contextlib.suppress(Exception):
             from plugins.platforms.telegram.adapter import _probe_voice_duration_seconds
@@ -223,6 +233,10 @@ async def _telegram_send_one_media(bot, chat_id, media_path, is_voice, *, captio
             try:
                 return await _telegram_send_media(bot, chat_id, f, ext, is_voice, force_document, **media_kwargs)
             except Exception as media_err:
+                if reply_markup is not None:
+                    from telegram.error import BadRequest
+                    if not isinstance(media_err, BadRequest):
+                        raise  # Preserve uncertain outcomes, not duplicate controls.
                 err_text = str(media_err).lower()
                 if _is_telegram_thread_not_found(media_err) and media_kwargs.get("message_thread_id"):
                     logger.warning("Thread %s not found for media send, retrying without message_thread_id",
@@ -256,9 +270,37 @@ def _telegram_format(message):
         return message, ParseMode.MARKDOWN_V2, False  # formatting unavailable: send as-is
 
 
+def _telegram_inline_buttons(message):
+    """Use the gateway grammar with an explicitly current-profile-owned registry.
+
+    Never adopt callback authority from the legacy ambient manager slot. Ordinary
+    text requires no plugin lookup; failed ownership/discovery still hides directives.
+    """
+    if not any(line.lstrip().startswith("HERMES_TELEGRAM_BUTTONS_JSON:")
+               for line in (message or "").splitlines()):
+        return message, None
+    from plugins.platforms.telegram.telegram_callbacks import TelegramCallbacksMixin
+
+    extractor = TelegramCallbacksMixin()
+    try:
+        from hermes_constants import get_hermes_home, hermes_home_key
+        from hermes_cli.plugins import get_plugin_manager
+
+        home = get_hermes_home().expanduser().resolve()
+        manager = get_plugin_manager()  # cached construction keyed by the active home
+        if (manager.home_path.expanduser().resolve() == home
+                and manager.scope_key == hermes_home_key(home)):
+            # The mixin discovers this exact owner under its home/lock, and fails closed.
+            extractor._plugin_callback_manager = manager
+    except Exception:
+        logger.debug("Standalone Telegram callback owner unavailable", exc_info=True)
+    return extractor._extract_telegram_inline_buttons(message)
+
+
 async def _send_telegram(token, chat_id, message, media_files=None, thread_id=None, disable_link_previews=False, force_document=False):
     """One-shot Telegram Bot API send; parse failures fall back to plain text."""
     try:
+        message, reply_markup = _telegram_inline_buttons(message)
         formatted, send_parse_mode, _has_html = _telegram_format(message)
         bot = _telegram_bot(token)
         from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
@@ -271,37 +313,60 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
         # disable_web_page_preview is only valid for send_message, not media sends.
         text_kwargs = {**thread_kwargs, **({"disable_web_page_preview": True} if disable_link_previews else {})}
         last_msg, warnings, _tg_caption = None, [], None
+        keyboard_confirmed = False
         # MEDIA caption rides on the bubble as its *formatted* caption; formatting can inflate a
         # raw <1024 string past Telegram's cap, so re-check in UTF-16 units.
         _cap, _ = _media_caption_split(message, media_files, max_caption_len=_TELEGRAM_CAPTION_LIMIT)
         if _cap is not None and utf16_len(formatted) <= _TELEGRAM_CAPTION_LIMIT:
             _tg_caption, formatted = formatted, ""  # suppress the separate text send below
         # Chunk *after* formatting, in UTF-16 units: escaping can push a raw-<4096 message over.
-        for chunk in BasePlatformAdapter.truncate_message(formatted, 4096, len_fn=utf16_len) if formatted.strip() else ():
+        chunks = BasePlatformAdapter.truncate_message(formatted, 4096, len_fn=utf16_len) if formatted.strip() else []
+        for index, chunk in enumerate(chunks):
+            if reply_markup is not None and index == len(chunks) - 1:
+                text_kwargs["reply_markup"] = reply_markup
             last_msg = await _telegram_send_text_chunk(bot, int_chat_id, chunk, send_parse_mode, _has_html, text_kwargs)
-        for media_path, is_voice in media_files:
+            keyboard_confirmed = bool(text_kwargs.get("reply_markup"))
+        # Media-only controls belong on the final existing attachment. Missing
+        # paths cannot consume them; failed uploads must never replay them.
+        final_media = next((i for i in range(len(media_files) - 1, -1, -1)
+                            if os.path.exists(media_files[i][0])), None) if reply_markup is not None and not chunks else None
+        media_failed = False
+        for index, (media_path, is_voice) in enumerate(media_files):
             if not os.path.exists(media_path):
                 warnings.append(f"Media file not found, skipping: {media_path}")
                 logger.warning(warnings[-1])
                 # Caption mode suppressed the text send; the file is gone, so deliver the words alone.
                 if _tg_caption is not None and last_msg is None:
                     try:
-                        last_msg = await _send_telegram_message_with_retry(
-                            bot, chat_id=int_chat_id, text=_tg_caption, parse_mode=send_parse_mode, **text_kwargs)
+                        if reply_markup is not None:
+                            text_kwargs["reply_markup"] = reply_markup
+                        last_msg = await _telegram_send_text_chunk(
+                            bot, int_chat_id, _tg_caption, send_parse_mode, _has_html, text_kwargs)
+                        keyboard_confirmed = reply_markup is not None
                         _tg_caption = None  # delivered — don't re-caption a later file
                     except Exception as _cap_err:
                         logger.warning("Telegram caption-fallback send failed for missing media: %s",
                                        _sanitize_error_text(_cap_err))
                 continue
+            media_markup = reply_markup if index == final_media else None
             try:
                 last_msg = await _telegram_send_one_media(
                     bot, int_chat_id, media_path, is_voice, caption=_tg_caption, parse_mode=send_parse_mode,
-                    has_html=_has_html, thread_kwargs=thread_kwargs, force_document=force_document)
+                    has_html=_has_html, thread_kwargs=thread_kwargs, force_document=force_document,
+                    **({"reply_markup": media_markup} if media_markup is not None else {}))
+                keyboard_confirmed = keyboard_confirmed or media_markup is not None
             except Exception as e:
+                media_failed = True
                 warnings.append(_sanitize_error_text(f"Failed to send media {media_path}: {e}"))
                 logger.error(warnings[-1])
+                if media_markup is not None:
+                    warnings.append("Inline keyboard delivery unconfirmed after media failure; "
+                                    "controls were not replayed to avoid duplicates.")
         if last_msg is None:
             return {"error": _NO_DELIVERABLE, **({"warnings": warnings} if warnings else {})}
+        if reply_markup is not None and (media_failed or not keyboard_confirmed):
+            return {"error": "Telegram card delivery incomplete; text/media or keyboard delivery unconfirmed", "warnings": warnings,
+                    "message_id": str(last_msg.message_id)}
         return _success("telegram", chat_id, warnings, message_id=str(last_msg.message_id))
     except ImportError:
         return {"error": "python-telegram-bot not installed. Run: "

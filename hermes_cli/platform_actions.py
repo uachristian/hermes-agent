@@ -54,8 +54,9 @@ async def _discord_add_reaction(adapter: Any, chat_id: str, message_id: str, emo
 
 
 async def _telegram_set_thread_title(adapter, chat_id, thread_id, title):
-    await adapter.rename_dm_topic(chat_id, int(thread_id), title)
-    return _ok(action="set_thread_title")
+    if await adapter.rename_dm_topic(chat_id, int(thread_id), title) is True:
+        return _ok(action="set_thread_title")
+    return _err("action_failed", "telegram topic rename was not confirmed")
 
 
 async def _discord_set_thread_title(adapter, chat_id, thread_id, title):
@@ -70,6 +71,14 @@ _VERBS = {
 }
 
 
+def _issue_platform_actions(context):
+    """Public construction grants nothing; retain only the manager-issued context."""
+    instance = PlatformActions(context.plugin_id)
+    if context._manager._platform_action_contexts.get(context.plugin_id) is context:
+        instance._context = context
+    return instance
+
+
 class PlatformActions:
     """Per-plugin facade over the live gateway adapter registry.
 
@@ -80,6 +89,7 @@ class PlatformActions:
 
     def __init__(self, plugin_id: str):
         self._plugin_id = plugin_id
+        self._context = None
 
     # -- shared plumbing ----------------------------------------------------
 
@@ -146,7 +156,8 @@ class PlatformActions:
 
     def _gate(self, platform: str, **required: Any):
         """Run the shared gate chain. Returns ``(adapter, error_dict)``."""
-        if not self._capability_granted():
+        from hermes_cli.plugins_callbacks import context_active
+        if self._context is None or not context_active(self._context) or not self._capability_granted():
             return None, _err(
                 "capability_not_granted",
                 f"plugin {self._plugin_id!r} lacks the {CAPABILITY_ID!r} "
@@ -158,7 +169,17 @@ class PlatformActions:
                 return None, _err("invalid_argument", f"{name} must be a non-empty string")
         return self._resolve_adapter(platform)
 
-    async def _run(self, verb: str, platform: str, *args: str, **required: Any) -> dict[str, Any]:
+    async def _run(self, verb: str, platform: str, *args: str, **required: Any) -> Dict[str, Any]:
+        from hermes_cli.plugins_callbacks import plugin_callback_scope
+        if self._context is None:
+            return _err("capability_not_granted", "facade was not issued to a loaded plugin")
+        try:
+            with plugin_callback_scope(self._context._manager):
+                return await self._run_scoped(verb, platform, *args, **required)
+        except Exception:
+            return _err("action_failed", "plugin owner scope could not be established")
+
+    async def _run_scoped(self, verb: str, platform: str, *args: str, **required: Any) -> Dict[str, Any]:
         """Gate, dispatch *verb* to the adapter's platform implementation, audit, return."""
         adapter, error = self._gate(platform, **required)
         if error is None and adapter is not None:

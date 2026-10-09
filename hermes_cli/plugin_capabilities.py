@@ -118,13 +118,13 @@ def granted_capabilities(plugin_id: str, config: Optional[Mapping[str, Any]] = N
 
 
 def _legacy_gate_set(entry: Mapping[str, Any], spec: CapabilitySpec) -> bool:
-    """True when the deprecated ``allow_*`` key for *spec* is truthy."""
+    """True when the deprecated ``allow_*`` key for *spec* is literal True."""
     node: Any = entry
     for part in spec.legacy_path:
         if not isinstance(node, Mapping):
             return False
         node = node.get(part)
-    return bool(node)
+    return node is True
 
 
 def plugin_capability_granted(plugin_id: str, capability: str, config: Optional[Mapping[str, Any]] = None) -> bool:

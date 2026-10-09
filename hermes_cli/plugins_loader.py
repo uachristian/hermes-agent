@@ -450,6 +450,11 @@ class PluginLoaderMixin:
         for warning in validate_config_schema(plugin_id, manifest.config_schema, settings):
             logger.warning("Plugin %s config: %s", plugin_id, warning)
 
+    def _drop_retained_context(self, plugin_key: str) -> None:
+        """Revoke the manager-issued context (platform actions, callbacks)."""
+        with self._authority_lock:
+            self._platform_action_contexts.pop(plugin_key, None)
+
     def _load_plugin(self, manifest: PluginManifest) -> None:
         """Import a plugin module and call its ``register(ctx)`` function."""
         with self._discovery_lock, _plugin_home_scope(self.home_path):
@@ -515,6 +520,10 @@ class PluginLoaderMixin:
             register_fn(ctx)
             return True
 
+        # Retain the manager-issued context before the deadline worker runs so an abandoned worker can
+        # never publish authority after the failure path below has already revoked it.
+        with self._authority_lock:
+            self._platform_action_contexts[plugin_key] = ctx
         try:
             if run_with_load_deadline(plugin_key, ctx, _import_and_register):
                 self._attribute_registrations(loaded, plugin_key, registration_start)
@@ -522,11 +531,14 @@ class PluginLoaderMixin:
                 from hermes_cli.plugins_ledger import _hook_source_of
 
                 self._drop_fallback_hooks(_hook_source_of(manifest.name, loaded.module))
+            else:
+                self._drop_retained_context(plugin_key)
         except (Exception, SystemExit) as exc:
             # SystemExit too: a plugin module with an unguarded ``main()``/``sys.exit()`` must not take the
             # whole process (and every other plugin's registry) down with it; KeyboardInterrupt still propagates.
             # PluginLoadTimeout lands here as well: the abandoned worker's later registrations are refused
             # by ``ctx``, and whatever it registered before hanging is disposed below.
+            self._drop_retained_context(plugin_key)
             owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
             self._dispose_registrations(owned)
             self._forget_registrations(owned)
@@ -535,6 +547,15 @@ class PluginLoaderMixin:
             # from later event dispatch.
             self._remove_plugin_subscriptions(plugin_key)
             logger.warning("Failed to load plugin '%s': %s", manifest.name, _load_error_text(exc), exc_info=_PLUGINS_DEBUG)
+        except BaseException:
+            # KeyboardInterrupt/GeneratorExit still propagate, but never with retained action authority or
+            # half-registered callbacks left reachable.
+            self._drop_retained_context(plugin_key)
+            owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
+            self._dispose_registrations(owned)
+            self._forget_registrations(owned)
+            self._remove_plugin_subscriptions(plugin_key)
+            raise
         # The failure path swept this plugin's whole ledger (not just the registration_start slice), so
         # discovery-time pre-registrations are gone too.
         # There is no live tool left to credit — attribution and the registry agree at zero. Only the

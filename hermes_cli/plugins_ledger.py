@@ -229,19 +229,27 @@ class PluginLedgerMixin:
         — including on_unload callbacks and supervised tasks — is disposed in reverse acquisition order with
         identity-conditional inverses. Returns ``True`` when anything was found."""
         unload_all = plugin is None
-        if unload_all:
-            target_keys = set(self._ownership_ledger) | set(self._plugins)
-            registrations = list(self._registration_order)
-        else:
-            target_keys = self._unload_target_keys(self._resolve_plugin_key(plugin))
-            registrations = [r for r in self._registration_order if r.plugin_key in target_keys]
-            # Persistent registrations are absent from _registration_order (unload-all keeps them), but a
-            # *targeted* unload is the disable/uninstall path: a disabled auth plugin's provider must NOT stay
-            # live process-wide.
-            # See #91701.
-            registrations.extend(
-                r for key in target_keys for r in self._ownership_ledger.get(key, []) if r.persistent and r.active
-            )
+        # Revoke retained contexts and snapshot registrations in ONE authority critical section:
+        # a retained context can register at runtime (callbacks) under authority, so a
+        # snapshot taken before the revoke can miss a late registration and leave it as a zombie.
+        with self._authority_lock:
+            if unload_all:
+                target_keys = set(self._ownership_ledger) | set(self._plugins)
+                self._platform_action_contexts.clear()
+                registrations = list(self._registration_order)
+            else:
+                target_keys = self._unload_target_keys(self._resolve_plugin_key(plugin))
+                for key in target_keys:
+                    self._platform_action_contexts.pop(key, None)
+                registrations = [r for r in self._registration_order if r.plugin_key in target_keys]
+                # Persistent registrations are absent from _registration_order (unload-all keeps them), but a
+                # *targeted* unload is the disable/uninstall path: a disabled auth plugin's provider must NOT
+                # stay live process-wide.
+                # See #91701.
+                registrations.extend(
+                    r for key in target_keys for r in self._ownership_ledger.get(key, [])
+                    if r.persistent and r.active
+                )
         found = bool(target_keys or registrations)
         self._dispose_registrations(registrations)
         self._forget_registrations(registrations)
@@ -294,6 +302,9 @@ class PluginLedgerMixin:
             self._platform_handler_factories,
         ):
             container.clear()
+        with self._authority_lock:
+            self._telegram_callback_handlers.clear()
+            self._platform_action_contexts.clear()
         self._context_engine = None
         with self._hook_timeout_lock:
             self._hook_running_callbacks.clear()

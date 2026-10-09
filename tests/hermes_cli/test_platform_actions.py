@@ -25,6 +25,16 @@ from gateway.config import Platform
 from hermes_cli.platform_actions import PlatformActions
 
 
+def _actions(plugin_id):
+    """Exercise verbs with a real loader-retained context, not a forgeable id."""
+    from hermes_cli.plugins import PluginManager, PluginManifest
+    manager = PluginManager()
+    contexts = []
+    with patch.object(manager, "_load_entrypoint_module", return_value=SimpleNamespace(register=contexts.append)):
+        manager._load_plugin(PluginManifest(name=plugin_id, source="entrypoint", path="fixture"))
+    return contexts[0].platform_actions
+
+
 def _grant(granted: bool):
     """Patch the capability check the facade performs."""
     return patch(
@@ -54,7 +64,7 @@ def _telegram_adapter(connected=True):
     a.platform = Platform.TELEGRAM
     a.is_connected = connected
     a._set_reaction = AsyncMock(return_value=True)
-    a.rename_dm_topic = AsyncMock(return_value=None)
+    a.rename_dm_topic = AsyncMock(return_value=True)
     return a
 
 
@@ -68,7 +78,7 @@ def _discord_adapter(connected=True):
 
 class TestGateDefaultOff:
     def test_no_grant_returns_structured_error(self):
-        actions = PlatformActions("some-plugin")
+        actions = _actions("some-plugin")
         adapter = _telegram_adapter()
 
         with _grant(False), _runner_with({Platform.TELEGRAM: adapter}):
@@ -82,7 +92,7 @@ class TestGateDefaultOff:
 
     def test_default_config_is_off_via_real_capability_check(self):
         """No patching of the check itself: an empty config entry denies."""
-        actions = PlatformActions("some-plugin")
+        actions = _actions("some-plugin")
         with patch(
             "hermes_cli.plugin_capabilities._plugin_entry", return_value={}
         ):
@@ -96,7 +106,7 @@ class TestGateDefaultOff:
         }
 
     def test_legacy_allow_platform_actions_key_grants(self):
-        actions = PlatformActions("some-plugin")
+        actions = _actions("some-plugin")
         adapter = _telegram_adapter()
         with patch(
             "hermes_cli.plugin_capabilities._plugin_entry",
@@ -108,7 +118,7 @@ class TestGateDefaultOff:
         assert result["ok"] is True
 
     def test_granted_capabilities_list_grants(self):
-        actions = PlatformActions("some-plugin")
+        actions = _actions("some-plugin")
         adapter = _telegram_adapter()
         with patch(
             "hermes_cli.plugin_capabilities._plugin_entry",
@@ -120,7 +130,7 @@ class TestGateDefaultOff:
         assert result["ok"] is True
 
     def test_capability_check_failure_fails_closed(self):
-        actions = PlatformActions("some-plugin")
+        actions = _actions("some-plugin")
         with patch(
             "hermes_cli.plugin_capabilities.plugin_capability_granted",
             side_effect=RuntimeError("corrupt config"),
@@ -133,25 +143,25 @@ class TestGateDefaultOff:
 
 class TestStructuredErrors:
     def test_no_gateway_runner(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         with _grant(True), patch("gateway.run._gateway_runner_ref", lambda: None):
             result = asyncio.run(actions.add_reaction("telegram", "1", "2", "x"))
         assert result["error"] == "gateway_unavailable"
 
     def test_unknown_platform(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         with _grant(True), _runner_with({}):
             result = asyncio.run(actions.add_reaction("smoke-signals", "1", "2", "x"))
         assert result["error"] == "unknown_platform"
 
     def test_adapter_not_registered(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         with _grant(True), _runner_with({}):
             result = asyncio.run(actions.add_reaction("telegram", "1", "2", "x"))
         assert result["error"] == "adapter_not_registered"
 
     def test_adapter_disconnected(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _telegram_adapter(connected=False)
         with _grant(True), _runner_with({Platform.TELEGRAM: adapter}):
             result = asyncio.run(actions.add_reaction("telegram", "1", "2", "x"))
@@ -160,13 +170,13 @@ class TestStructuredErrors:
 
     @pytest.mark.parametrize("bad", ["", "   ", None, 123])
     def test_invalid_arguments(self, bad):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         with _grant(True):
             result = asyncio.run(actions.add_reaction("telegram", "1", "2", bad))
         assert result["error"] == "invalid_argument"
 
     def test_adapter_exception_becomes_action_failed(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _telegram_adapter()
         adapter._set_reaction = AsyncMock(side_effect=RuntimeError("api down"))
         with _grant(True), _runner_with({Platform.TELEGRAM: adapter}):
@@ -176,7 +186,7 @@ class TestStructuredErrors:
         assert "api down" in result["detail"]
 
     def test_unsupported_platform_action(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = MagicMock()
         adapter.platform = Platform.SLACK
         adapter.is_connected = True
@@ -187,7 +197,7 @@ class TestStructuredErrors:
 
 class TestVerbRouting:
     def test_telegram_add_reaction_routes_to_set_reaction(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _telegram_adapter()
         with _grant(True), _runner_with({Platform.TELEGRAM: adapter}):
             result = asyncio.run(
@@ -197,7 +207,7 @@ class TestVerbRouting:
         adapter._set_reaction.assert_awaited_once_with("-100123", "456", "\U0001F44D")
 
     def test_telegram_set_reaction_false_is_action_failed(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _telegram_adapter()
         adapter._set_reaction = AsyncMock(return_value=False)
         with _grant(True), _runner_with({Platform.TELEGRAM: adapter}):
@@ -205,7 +215,7 @@ class TestVerbRouting:
         assert result["error"] == "action_failed"
 
     def test_telegram_set_thread_title_routes_to_rename_dm_topic(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _telegram_adapter()
         with _grant(True), _runner_with({Platform.TELEGRAM: adapter}):
             result = asyncio.run(
@@ -215,7 +225,7 @@ class TestVerbRouting:
         adapter.rename_dm_topic.assert_awaited_once_with("123", 42, "New title")
 
     def test_discord_set_thread_title_routes_to_rename_thread(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _discord_adapter()
         with _grant(True), _runner_with({Platform.DISCORD: adapter}):
             result = asyncio.run(
@@ -225,7 +235,7 @@ class TestVerbRouting:
         adapter.rename_thread.assert_awaited_once_with("321", "Renamed")
 
     def test_discord_rename_false_is_action_failed(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _discord_adapter()
         adapter.rename_thread = AsyncMock(return_value=False)
         with _grant(True), _runner_with({Platform.DISCORD: adapter}):
@@ -235,7 +245,7 @@ class TestVerbRouting:
         assert result["error"] == "action_failed"
 
     def test_discord_add_reaction_fetches_and_reacts(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _discord_adapter()
         message = MagicMock()
         message.add_reaction = AsyncMock()
@@ -253,7 +263,7 @@ class TestVerbRouting:
         message.add_reaction.assert_awaited_once_with("\U0001F44D")
 
     def test_discord_add_reaction_non_numeric_ids(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         adapter = _discord_adapter()
         adapter._client = MagicMock()
         with _grant(True), _runner_with({Platform.DISCORD: adapter}):
@@ -269,7 +279,7 @@ class TestMultiplexProfileRouting:
     of GatewayAuthorizationMixin._authorization_adapter (#85245)."""
 
     def test_secondary_profile_routes_to_its_own_adapter_not_default(self):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         default_adapter = _telegram_adapter()
         team_b_adapter = _telegram_adapter()
         with (
@@ -294,7 +304,7 @@ class TestMultiplexProfileRouting:
         ids=["no-registry-entry", "resolution-error"],
     )
     def test_unresolvable_profile_fails_closed_never_default_bot(self, resolver):
-        actions = PlatformActions("p")
+        actions = _actions("p")
         default_adapter = _telegram_adapter()
         with (
             _grant(True),

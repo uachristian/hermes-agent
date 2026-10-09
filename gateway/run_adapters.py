@@ -1881,6 +1881,11 @@ class GatewayAdapterLifecycleMixin:
         adapter = self._instantiate_adapter(platform, config)
         if adapter is not None:
             adapter.gateway_runner = self
+            if platform == Platform.TELEGRAM:
+                # Startup/reconnect construct under the transport home. Retain that
+                # manager: callback arrival may have an unrelated ambient profile.
+                from hermes_cli.plugins import get_plugin_manager
+                adapter._plugin_callback_manager = get_plugin_manager()
         return adapter
 
     def _instantiate_adapter(self, platform: Platform, config: Any) -> Optional[BasePlatformAdapter]:
